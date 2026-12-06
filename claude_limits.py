@@ -7,6 +7,7 @@ OAuth token from the macOS keychain. Never writes anything to Claude / Anthropic
 Run:  python3 claude_limits.py
 Test: python3 claude_limits.py --selftest
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -46,22 +47,78 @@ def now_ts():
     return datetime.now(timezone.utc).timestamp()
 
 
-def get_token():
-    """Read Claude Code's OAuth access token from the keychain. None if missing/expired."""
-    r = subprocess.run(
-        ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-        capture_output=True, text=True,
-    )
+DEFAULT_SERVICE = "Claude Code-credentials"
+
+
+def service_for(config_dir):
+    """Keychain service Claude Code uses when CLAUDE_CONFIG_DIR=config_dir."""
+    return f"{DEFAULT_SERVICE}-{hashlib.sha256(config_dir.encode()).hexdigest()[:8]}"
+
+
+def _email(claude_json):
+    try:
+        return json.load(open(claude_json)).get("oauthAccount", {}).get("emailAddress")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+
+
+def discover_accounts(home=None):
+    """Default ~/.claude account + every ~/.claude_* / ~/.claude-* config dir that has a .claude.json."""
+    home = home or os.path.expanduser("~")
+    default_dir = os.path.join(home, ".claude")
+    accts = [{
+        "id": "default",
+        "label": _email(os.path.join(home, ".claude.json")) or "default",
+        # plain entry when CLAUDE_CONFIG_DIR is unset, hashed one when it points at ~/.claude
+        "services": [DEFAULT_SERVICE, service_for(default_dir)],
+    }]
+    for name in sorted(os.listdir(home)):
+        d = os.path.join(home, name)
+        if not (name.startswith((".claude_", ".claude-")) and os.path.isdir(d)):
+            continue
+        cj = os.path.join(d, ".claude.json")
+        if not os.path.isfile(cj):
+            continue
+        accts.append({"id": name, "label": _email(cj) or name, "services": [service_for(d)]})
+    return accts
+
+
+def pick_token(creds, now):
+    """Newest non-expired accessToken among keychain JSON blobs (None entries allowed)."""
+    best = None
+    for c in creds:
+        o = (c or {}).get("claudeAiOauth") or {}
+        exp, tok = o.get("expiresAt") or 0, o.get("accessToken")
+        if tok and exp / 1000 > now and (best is None or exp > best[0]):
+            best = (exp, tok)
+    return best[1] if best else None
+
+
+def account_state(state, account_id):
+    """Notification state for one account (thresholds fire per account)."""
+    return state.setdefault("accounts", {}).setdefault(account_id, {})
+
+
+def selected_account(state, accts):
+    ids = [a["id"] for a in accts]
+    sel = state.get("selected")
+    return sel if sel in ids else ids[0]
+
+
+def read_keychain(service):
+    r = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
+                       capture_output=True, text=True)
     if r.returncode != 0:
         return None
     try:
-        o = json.loads(r.stdout).get("claudeAiOauth", {})
+        return json.loads(r.stdout)
     except json.JSONDecodeError:
         return None
-    exp = o.get("expiresAt")  # ms epoch
-    if exp and exp / 1000 < now_ts():
-        return None
-    return o.get("accessToken")
+
+
+def get_token(account):
+    """OAuth access token for account (from discover_accounts). None if missing/expired."""
+    return pick_token([read_keychain(s) for s in account["services"]], now_ts())
 
 
 def claude_version():
@@ -131,23 +188,47 @@ def run_app():
             self.ver = claude_version()
             self.next_ok = 0.0   # don't call endpoint before this ts (429 backoff)
             self.backoff = 0.0
+            self.accounts = discover_accounts()
+            self.selected = selected_account(load_state(), self.accounts)
+            self.account_menu = rumps.MenuItem("Account")
+            for a in self.accounts:
+                item = rumps.MenuItem(a["label"], callback=self.make_select(a["id"]))
+                item.state = int(a["id"] == self.selected)
+                self.account_menu.add(item)
             self.line_5h = rumps.MenuItem("5h: …")
             self.line_wk = rumps.MenuItem("week: …")
             self.line_reset = rumps.MenuItem("")
-            self.menu = [self.line_5h, self.line_wk, self.line_reset, None,
+            self.menu = [self.line_5h, self.line_wk, self.line_reset, None, self.account_menu,
                          rumps.MenuItem("Refresh now", callback=lambda _: self.tick(None))]
             self.timer = rumps.Timer(self.tick, POLL_SECONDS)
             self.timer.start()
             self.tick(None)
 
+        def account(self):
+            return next(a for a in self.accounts if a["id"] == self.selected)
+
+        def make_select(self, account_id):
+            def select(_):
+                self.selected = account_id
+                for a in self.accounts:
+                    self.account_menu[a["label"]].state = int(a["id"] == account_id)
+                state = load_state()
+                state["selected"] = account_id
+                save_state(state)
+                self.title = "claude … "
+                self.line_5h.title, self.line_wk.title = "5h: …", "week: …"
+                self.tick(None)
+            return select
+
         def tick(self, _):
             if now_ts() < self.next_ok:
                 return  # in 429 backoff window; don't touch the bucket
-            token = get_token()
+            acct = self.account()
+            token = get_token(acct)
             if not token:
                 self.title = "⚠ re-auth"
-                self.line_5h.title = "Token missing/expired"
-                self.line_wk.title = "Run `claude` once to refresh, then Refresh now"
+                self.line_5h.title = f"Token missing/expired ({acct['label']})"
+                self.line_wk.title = "Run `claude` once with that account, then Refresh now"
                 self.line_reset.title = ""
                 return
             try:
@@ -168,6 +249,7 @@ def run_app():
             self.backoff = 0.0  # success -> reset backoff
 
             state = load_state()
+            astate = account_state(state, acct["id"])
             u5 = float((data.get("five_hour") or {}).get("utilization") or 0)
             uw = float((data.get("seven_day") or {}).get("utilization") or 0)
             r5 = (data.get("five_hour") or {}).get("resets_at")
@@ -176,15 +258,15 @@ def run_app():
             for key, label in WINDOWS:
                 w = data.get(key) or {}
                 util = float(w.get("utilization") or 0)
-                for t in update_window(state, key, util, w.get("resets_at")):
-                    notify(f"Claude {label} limit", f"{util:.0f}% used (crossed {t}%)")
+                for t in update_window(astate, key, util, w.get("resets_at")):
+                    notify(f"Claude {label} limit · {acct['label']}", f"{util:.0f}% used (crossed {t}%)")
             save_state(state)
 
             icon = "🟢" if max(u5, uw) < 50 else "🟡" if max(u5, uw) < 80 else "🔴"
             self.title = f"{icon} {fmt_left(r5)} {u5:.0f}% · wk {uw:.0f}%"
             self.line_5h.title = f"session: {u5:.0f}%  ({fmt_left(r5)} left, resets {fmt_reset(r5)})"
             self.line_wk.title = f"week:       {uw:.0f}%  (resets {fmt_reset(rw)})"
-            self.line_reset.title = f"updated {datetime.now().strftime('%H:%M:%S')}"
+            self.line_reset.title = f"{acct['label']} · updated {datetime.now().strftime('%H:%M:%S')}"
 
     ClaudeLimits().run()
 
@@ -198,13 +280,63 @@ def selftest():
     assert update_window(s, "five_hour", 99, "T1") == []          # all fired
     assert update_window(s, "five_hour", 55, "T2") == [50]        # window reset re-arms
     assert newly_crossed(100, []) == [50, 80, 90]
+
+    # keychain service name = sha256(config dir)[:8], like Claude Code does
+    assert service_for("/Users/x/.claude_personal") == \
+        "Claude Code-credentials-" + hashlib.sha256(b"/Users/x/.claude_personal").hexdigest()[:8]
+
+    # account discovery: default ~/.claude + any ~/.claude_* / ~/.claude-* dir with a .claude.json
+    import tempfile
+    with tempfile.TemporaryDirectory() as home:
+        os.mkdir(os.path.join(home, ".claude"))
+        def write_cfg(path, email):
+            with open(path, "w") as f:
+                json.dump({"oauthAccount": {"emailAddress": email}}, f)
+        write_cfg(os.path.join(home, ".claude.json"), "work@x.pt")
+        pers = os.path.join(home, ".claude_personal")
+        os.mkdir(pers)
+        write_cfg(os.path.join(pers, ".claude.json"), "me@x.com")
+        os.mkdir(os.path.join(home, ".claude_empty"))                      # no .claude.json -> ignored
+        open(os.path.join(home, ".claude-limits-state.json"), "w").close()  # file, not dir -> ignored
+        accts = discover_accounts(home)
+        assert [a["label"] for a in accts] == ["work@x.pt", "me@x.com"], accts
+        assert accts[0]["id"] == "default"
+        assert accts[0]["services"] == ["Claude Code-credentials", service_for(os.path.join(home, ".claude"))]
+        assert accts[1]["id"] == ".claude_personal"
+        assert accts[1]["services"] == [service_for(pers)]
+
+    # token pick: newest non-expired wins; all expired/missing -> None
+    c = lambda tok, exp: {"claudeAiOauth": {"accessToken": tok, "expiresAt": exp}}
+    assert pick_token([c("old", 2000_000), c("new", 3000_000)], now=1000) == "new"
+    assert pick_token([None, c("ok", 3000_000)], now=1000) == "ok"
+    assert pick_token([c("dead", 500_000)], now=1000) is None
+    assert pick_token([], now=1000) is None
+
+    # per-account notification state + persisted selection
+    s = {}
+    assert update_window(account_state(s, "a"), "five_hour", 55, "T1") == [50]
+    assert update_window(account_state(s, "b"), "five_hour", 55, "T1") == [50]  # independent
+    assert selected_account(s, accts) == "default"                 # nothing saved -> first
+    s["selected"] = ".claude_personal"
+    assert selected_account(s, accts) == ".claude_personal"
+    s["selected"] = "gone"
+    assert selected_account(s, accts) == "default"                 # stale -> first
     print("selftest ok")
 
 
 def probe():
-    token = get_token()
+    state = load_state()
+    accts = discover_accounts()
+    want = sys.argv[sys.argv.index("--probe") + 1] if len(sys.argv) > sys.argv.index("--probe") + 1 else None
+    acct = next((a for a in accts if want in (a["id"], a["label"])), None) if want else \
+        next(a for a in accts if a["id"] == selected_account(state, accts))
+    if not acct:
+        print("unknown account; known: " + ", ".join(a["label"] for a in accts))
+        return
+    print(f"account: {acct['label']}")
+    token = get_token(acct)
     if not token:
-        print("no valid token (missing/expired) -> run `claude` once, retry")
+        print("no valid token (missing/expired) -> run `claude` once with that account, retry")
         return
     try:
         print(json.dumps(fetch_usage(token, claude_version()), indent=2))

@@ -14,6 +14,17 @@ notifies you before you hit them.
 
 Click the icon for both limits + exact reset times.
 
+## Multiple accounts
+
+If you run Claude Code with more than one account (e.g. work in `~/.claude`,
+personal via `CLAUDE_CONFIG_DIR=~/.claude_personal`), pick which one to watch
+under **Account** in the menu. Accounts are found automatically: the default
+`~/.claude` plus every `~/.claude_*` / `~/.claude-*` dir that has a
+`.claude.json`, labelled by the account e-mail. The choice is remembered, and
+notifications are tracked per account. Only the selected account is polled.
+
+`--probe <id|email>` probes a specific account (default: the selected one).
+
 ## Notifications
 
 Native macOS alerts when you cross **50%**, **80%**, and **90%** — on *both* the
